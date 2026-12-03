@@ -6,8 +6,15 @@ import SwiftUI
 /// Command Line Tools don't ship the SwiftUI macro plugin, so the app must build without it.
 @MainActor @Observable
 final class UIState {
+    enum Tab { case jobs, inbox }
+
     var contentHeight: CGFloat = 0
+    var inboxHeight: CGFloat = 0
     var hoveredRow: String?
+    var tab = Tab.jobs
+    var inboxUnreadOnly = false
+    /// nil = all inbox sources.
+    var inboxSource: String?
 }
 
 struct MenuView: View {
@@ -22,24 +29,327 @@ struct MenuView: View {
                 Banner(text: error, systemImage: "exclamationmark.triangle.fill", color: .orange)
                 Divider()
             }
-            let sections = store.sections
-            if sections.isEmpty {
-                EmptyStateView()
+            if store.hasInbox {
+                TabBar()
+                Divider()
+            }
+            if store.hasInbox && ui.tab == .inbox {
+                InboxView()
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        ForEach(sections) { SectionView(section: $0) }
-                    }
-                    .padding(12)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.contentHeight = $0 }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: min(max(ui.contentHeight, 60), 560))
+                JobsView()
             }
             Divider()
             FooterView()
         }
         .frame(width: 400)
+    }
+}
+
+private struct JobsView: View {
+    @Environment(Store.self) private var store
+    @Environment(UIState.self) private var ui
+
+    var body: some View {
+        let sections = store.sections
+        if sections.isEmpty {
+            EmptyStateView()
+        } else {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(sections) { SectionView(section: $0) }
+                }
+                .padding(12)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.contentHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(height: min(max(ui.contentHeight, 60), 560))
+        }
+    }
+}
+
+private struct TabBar: View {
+    @Environment(Store.self) private var store
+    @Environment(UIState.self) private var ui
+
+    var body: some View {
+        let summary = store.summary
+        HStack(spacing: 4) {
+            TabButton(title: "Jobs", count: summary.active, countColor: .secondary, isSelected: ui.tab == .jobs) {
+                ui.tab = .jobs
+            }
+            TabButton(title: "Inbox", count: summary.unread, countColor: .blue, isSelected: ui.tab == .inbox) {
+                ui.tab = .inbox
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+    }
+}
+
+private struct TabButton: View {
+    let title: String
+    let count: Int
+    let countColor: Color
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Text(title).font(.callout.weight(isSelected ? .semibold : .regular))
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(countColor))
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 6).fill(isSelected ? Color.primary.opacity(0.09) : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isSelected ? .primary : .secondary)
+    }
+}
+
+// MARK: - Inbox
+
+private struct InboxView: View {
+    @Environment(Store.self) private var store
+    @Environment(UIState.self) private var ui
+
+    var body: some View {
+        @Bindable var ui = ui
+        let sources = store.inboxSources
+        // A filter left over from a source that was since removed falls back to all.
+        let selected = sources.first { $0.id == ui.inboxSource }
+        let entries = store.inboxEntries(source: selected?.id, unreadOnly: ui.inboxUnreadOnly)
+        let unread = selected?.unread ?? sources.reduce(0) { $0 + $1.unread }
+
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("", selection: $ui.inboxUnreadOnly) {
+                    Text("All").tag(false)
+                    Text("Unread").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .fixedSize()
+
+                if sources.count > 1 {
+                    Menu {
+                        Button("All sources") { ui.inboxSource = nil }
+                        Divider()
+                        ForEach(sources) { source in
+                            Button(source.unread > 0 ? "\(source.name) (\(source.unread))" : source.name) {
+                                ui.inboxSource = source.id
+                            }
+                        }
+                    } label: {
+                        Text(selected?.name ?? "All sources")
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+                if sources.contains(where: \.isFetching) {
+                    ProgressView().controlSize(.mini)
+                }
+                Spacer()
+                IconButton(systemImage: "checkmark.circle", help: "Mark all read") {
+                    store.markAllRead(source: selected?.id)
+                }
+                .disabled(unread == 0)
+                IconButton(systemImage: "arrow.clockwise", help: "Refresh inbox sources") {
+                    store.refreshInbox(source: selected?.id)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            ForEach(sources.filter { $0.error != nil && (selected == nil || $0.id == selected?.id) }) { source in
+                Text("\(source.name): \(source.error ?? "")")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 4)
+            }
+
+            Divider()
+
+            if entries.isEmpty {
+                InboxEmptyView(unreadOnly: ui.inboxUnreadOnly)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(InboxGroup.group(entries)) { group in
+                            Text(group.title.uppercased())
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.top, group.isFirst ? 0 : 10)
+                                .padding(.bottom, 2)
+                            ForEach(group.entries, id: \.key) { entry in
+                                InboxRow(entry: entry, showSource: selected == nil && sources.count > 1)
+                            }
+                        }
+                    }
+                    .padding(12)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { ui.inboxHeight = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(max(ui.inboxHeight, 60), 560))
+            }
+        }
+    }
+}
+
+/// Entries bucketed by day, newest first.
+private struct InboxGroup: Identifiable {
+    let title: String
+    let entries: [InboxEntry]
+    let isFirst: Bool
+    var id: String { title }
+
+    static func group(_ entries: [InboxEntry], now: Date = Date()) -> [InboxGroup] {
+        let calendar = Calendar.current
+        let weekAgo = calendar.startOfDay(for: now).addingTimeInterval(-6 * 86400)
+        func bucket(_ date: Date) -> String {
+            if calendar.isDateInToday(date) { return "Today" }
+            if calendar.isDateInYesterday(date) { return "Yesterday" }
+            if date >= weekAgo { return "This week" }
+            return "Earlier"
+        }
+        var groups: [(String, [InboxEntry])] = []
+        for entry in entries {
+            let title = bucket(entry.sortDate)
+            if groups.last?.0 == title {
+                groups[groups.count - 1].1.append(entry)
+            } else {
+                groups.append((title, [entry]))
+            }
+        }
+        return groups.enumerated().map { InboxGroup(title: $1.0, entries: $1.1, isFirst: $0 == 0) }
+    }
+}
+
+extension InboxEntry {
+    var key: String { source + "/" + item.id }
+}
+
+private struct InboxRow: View {
+    @Environment(Store.self) private var store
+    @Environment(UIState.self) private var ui
+    let entry: InboxEntry
+    let showSource: Bool
+
+    private var rowKey: String { "inbox/" + entry.key }
+    private var isHovering: Bool { ui.hoveredRow == rowKey }
+    private var item: Item { entry.item }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Circle()
+                .fill(entry.isUnread ? Color.blue : .clear)
+                .frame(width: 7, height: 7)
+                .padding(.top, 5)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(item.title)
+                        .font(.callout.weight(entry.isUnread ? .semibold : .regular))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if isHovering {
+                        actions
+                    } else {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            Text(Format.ago(entry.sortDate, now: context.date))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let meta = meta {
+                    Text(meta).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
+                if let detail = item.detail, !detail.isEmpty {
+                    Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+        }
+        .opacity(entry.isGone ? 0.55 : 1)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 6).fill(isHovering ? Color.primary.opacity(0.07) : .clear))
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering { ui.hoveredRow = rowKey } else if ui.hoveredRow == rowKey { ui.hoveredRow = nil }
+        }
+        .onTapGesture { store.open(entry) }
+        .help(entry.isGone ? "No longer listed by the source" : (item.url ?? item.id))
+        .contextMenu {
+            if item.url != nil { Button("Open Link") { store.open(entry) } }
+            Button(entry.isUnread ? "Mark as Read" : "Mark as Unread") { store.setRead(entry, entry.isUnread) }
+            Button("Archive") { store.archive(entry) }
+            Divider()
+            Button("Copy ID") { copy(item.id) }
+            if let url = item.url { Button("Copy Link") { copy(url) } }
+        }
+    }
+
+    /// "Jira · PROJ · In Review · sam"
+    private var meta: String? {
+        var parts: [String] = []
+        if showSource { parts.append(store.inboxSources.first { $0.id == entry.source }?.name ?? entry.source) }
+        if let subtitle = item.subtitle, !subtitle.isEmpty { parts.append(subtitle) }
+        if let author = item.author, !author.isEmpty { parts.append(author) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private var actions: some View {
+        HStack(spacing: 0) {
+            IconButton(systemImage: entry.isUnread ? "envelope.open" : "envelope.badge",
+                       help: entry.isUnread ? "Mark as read" : "Mark as unread") {
+                store.setRead(entry, entry.isUnread)
+            }
+            IconButton(systemImage: "archivebox", help: "Archive") { store.archive(entry) }
+        }
+        .padding(.vertical, -4)
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+private struct InboxEmptyView: View {
+    @Environment(UIState.self) private var ui
+    let unreadOnly: Bool
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "tray").font(.title2).foregroundStyle(.tertiary)
+            Text(unreadOnly ? "All caught up" : "Inbox is empty").font(.callout)
+            if unreadOnly {
+                Button("Show all") { ui.inboxUnreadOnly = false }.controlSize(.small).padding(.top, 4)
+            } else {
+                Text("New items from inbox sources show up here.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
     }
 }
 

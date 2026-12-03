@@ -67,6 +67,16 @@ public struct PushState: Codable, Sendable, Equatable {
         return changed
     }
 
+    /// Drops a source's items first seen before `cutoff`. Returns whether anything was removed.
+    @discardableResult
+    public mutating func removeItems(in source: String, firstSeenBefore cutoff: Date) -> Bool {
+        guard let entries = sources[source] else { return false }
+        let kept = entries.filter { $0.value.firstSeen >= cutoff }
+        guard kept.count != entries.count else { return false }
+        sources[source] = kept.isEmpty ? nil : kept
+        return true
+    }
+
     /// Newest first (by startedAt, falling back to when gch first saw the item).
     public func items(in source: String) -> [Item] {
         (sources[source] ?? [:]).values

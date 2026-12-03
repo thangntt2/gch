@@ -55,12 +55,37 @@ public struct SourceConfig: Decodable, Sendable, Equatable, Identifiable {
     public var timeout: Seconds
     public var env: [String: String]?
     public var enabled: Bool
+    /// Which tab shows the source: progress of jobs, or the notification inbox.
+    public var view: View
+    /// Inbox: how many items the first sync shows as unread (newest first); the rest are archived.
+    public var backfill: Int
+    /// Inbox: what happens to an entry when the source stops reporting it.
+    public var onGone: GonePolicy
+    /// Inbox: notify about new items.
+    public var notify: Bool
+
+    public enum View: String, Decodable, Sendable {
+        case jobs, inbox
+    }
+
+    public enum GonePolicy: String, Decodable, Sendable {
+        /// Unread entries stay (marked gone), read ones are removed.
+        case auto
+        /// Entries stay, marked gone, until retention removes them.
+        case keep
+        /// Entries are removed right away.
+        case drop
+    }
+
+    public static let defaultBackfill = 100
 
     public var displayName: String { name ?? id }
     public var isPolled: Bool { type != .push }
+    public var isInbox: Bool { view == .inbox }
 
     enum CodingKeys: String, CodingKey {
         case id, name, type, command, url, method, headers, body, transform, interval, timeout, env, enabled
+        case view, backfill, onGone, notify
     }
 
     public init(id: String, type: Kind, command: String? = nil, url: String? = nil, transform: String? = nil,
@@ -73,6 +98,10 @@ public struct SourceConfig: Decodable, Sendable, Equatable, Identifiable {
         self.interval = Seconds(interval)
         self.timeout = Seconds(timeout)
         self.enabled = true
+        self.view = .jobs
+        self.backfill = Self.defaultBackfill
+        self.onGone = .auto
+        self.notify = true
     }
 
     public init(from decoder: Decoder) throws {
@@ -89,6 +118,10 @@ public struct SourceConfig: Decodable, Sendable, Equatable, Identifiable {
         interval = try c.decodeIfPresent(Seconds.self, forKey: .interval) ?? Seconds(30)
         timeout = try c.decodeIfPresent(Seconds.self, forKey: .timeout) ?? Seconds(30)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        view = try c.decodeIfPresent(View.self, forKey: .view) ?? .jobs
+        backfill = try c.decodeIfPresent(Int.self, forKey: .backfill) ?? Self.defaultBackfill
+        onGone = try c.decodeIfPresent(GonePolicy.self, forKey: .onGone) ?? .auto
+        notify = try c.decodeIfPresent(Bool.self, forKey: .notify) ?? true
         if let explicit = try c.decodeIfPresent(Kind.self, forKey: .type) {
             type = explicit
         } else {
@@ -133,8 +166,23 @@ public struct NotificationConfig: Decodable, Sendable, Equatable {
     }
 }
 
+public struct InboxConfig: Decodable, Sendable, Equatable {
+    /// Entries first seen longer ago than this leave the inbox.
+    public var keepFor = Seconds(30 * 86400)
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey { case keepFor }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keepFor = try c.decodeIfPresent(Seconds.self, forKey: .keepFor) ?? Seconds(30 * 86400)
+    }
+}
+
 public struct AppConfig: Decodable, Sendable, Equatable {
     public var sources: [SourceConfig] = []
+    public var inbox = InboxConfig()
     public var push = PushConfig()
     public var notifications = NotificationConfig()
     /// Hide succeeded/failed/stopped items this long after they finish. nil = never.
@@ -151,12 +199,13 @@ public struct AppConfig: Decodable, Sendable, Equatable {
     public init() {}
 
     enum CodingKeys: String, CodingKey {
-        case sources, push, notifications, hideFinishedAfter, shell, loginShell, path, env
+        case sources, inbox, push, notifications, hideFinishedAfter, shell, loginShell, path, env
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sources = try c.decodeIfPresent([SourceConfig].self, forKey: .sources) ?? []
+        inbox = try c.decodeIfPresent(InboxConfig.self, forKey: .inbox) ?? InboxConfig()
         push = try c.decodeIfPresent(PushConfig.self, forKey: .push) ?? PushConfig()
         notifications = try c.decodeIfPresent(NotificationConfig.self, forKey: .notifications) ?? NotificationConfig()
         hideFinishedAfter = try c.decodeIfPresent(Seconds.self, forKey: .hideFinishedAfter)
@@ -167,6 +216,9 @@ public struct AppConfig: Decodable, Sendable, Equatable {
     }
 
     public func source(_ id: String) -> SourceConfig? { sources.first { $0.id == id } }
+
+    /// Enabled sources shown in the inbox tab.
+    public var inboxSources: [SourceConfig] { sources.filter { $0.enabled && $0.isInbox } }
 
     public func validate() throws {
         var seen = Set<String>()
@@ -185,7 +237,11 @@ public struct AppConfig: Decodable, Sendable, Equatable {
             guard source.interval.value >= 1 else {
                 throw GchError("source \"\(source.id)\": interval must be at least 1s")
             }
+            guard source.backfill >= 0 else {
+                throw GchError("source \"\(source.id)\": backfill must be 0 or more")
+            }
         }
+        guard inbox.keepFor.value >= 60 else { throw GchError("inbox.keepFor must be at least 1m") }
         guard (1...65535).contains(push.port) else { throw GchError("push.port must be 1-65535") }
     }
 }
@@ -239,6 +295,10 @@ public enum ConfigLoader {
     # Hide succeeded/failed/stopped items this long after they finish.
     hideFinishedAfter: 1h
 
+    # Inbox entries leave after this long.
+    inbox:
+      keepFor: 30d
+
     notifications:
       enabled: true
       states: [succeeded, failed, waiting]
@@ -269,6 +329,17 @@ public enum ConfigLoader {
       #   timeout: 20s
       #   env:
       #     AWS_PROFILE: default
+
+      # Inbox: new things for you (tickets, PRs, articles) instead of job progress.
+      # The app remembers what it has seen; new ids show up unread.
+      # - id: reviews
+      #   name: Review requests
+      #   view: inbox
+      #   command: gh search prs --review-requested=@me --state open --json number,title,url,updatedAt,repository
+      #   transform: jq '[.[] | {id: .url, title, url, subtitle: .repository.nameWithOwner, date: .updatedAt}]'
+      #   interval: 5m
+      #   backfill: 100        # first sync: show up to this many existing items
+      #   onGone: auto         # auto | keep | drop — when the source stops listing an item
 
       # HTTP endpoint (raw JSON reshaped with jq).
       # - id: builds

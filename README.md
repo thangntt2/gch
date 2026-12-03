@@ -134,6 +134,44 @@ sources:
 - On failure (non-zero exit, timeout, bad JSON, HTTP error) the source shows the error and keeps its last good items.
 - `${env:NAME}` is expanded in `url`, `headers` and `body`; commands use normal shell `$NAME`.
 
+## Inbox
+
+A second tab for things that *arrive* rather than *progress*: tickets assigned to you, review requests, articles from your crawler. Sources stay plain CLIs; gch remembers what it has seen and owns read/unread.
+
+```yaml
+inbox:
+  keepFor: 30d                 # entries leave the inbox this long after gch first saw them
+
+sources:
+  - id: reviews
+    name: Review requests
+    view: inbox                # show in the Inbox tab instead of Jobs
+    command: gh search prs --review-requested=@me --state open --json number,title,url,updatedAt,repository
+    transform: jq '[.[] | {id: .url, title, url, subtitle: .repository.nameWithOwner, date: .updatedAt}]'
+    interval: 5m
+    backfill: 100              # first sync: up to this many existing items show unread (newest first)
+    onGone: auto               # source stopped listing an item: auto | keep | drop
+    notify: true               # one notification per sync ("4 new in Review requests")
+
+  - id: crawler                # pushed: gch set crawler <id> --title ... --url ...
+    view: inbox
+    type: push
+```
+
+- The source reports what exists *now* (a snapshot). Ids gch hasn't seen become unread entries.
+- First sync shows up to `backfill` existing items unread; older ones are archived silently, so they never show up as new.
+- `onGone`: `auto` keeps unread entries (dimmed) and removes read ones; `keep` keeps all until retention; `drop` removes at once.
+- Inbox items use `id`, `title`, `subtitle`, `detail`, `url`, plus `date` (sort key, ISO 8601 or epoch) and `author`. `state`/`progress` are ignored.
+- Click opens `url` and marks the entry read. Hover for read/unread and archive. Blue dot in the menu bar = unread.
+- State lives in `~/Library/Application Support/gch/inbox.json`. Removing a source (or its `view: inbox`) forgets its entries.
+
+```sh
+gch inbox                      # unread entries
+gch inbox ls --all [source]    # everything not archived
+gch inbox read jira PROJ-12    # also: unread, archive
+gch inbox read [source]        # mark a source (or everything) read
+```
+
 ## HTTP API (what the CLI uses)
 
 You normally don't need this: it's what `gch` talks to, documented for tools that can't run a binary (other machines via SSH tunnel, webhooks…). Bound to `127.0.0.1:47800` by default. Push sources need no config; unknown ones appear below configured sources. Pushed items survive restarts (`~/Library/Application Support/gch/push.json`).
@@ -148,6 +186,9 @@ You normally don't need this: it's what `gch` talks to, documented for tools tha
 | `GET /v1/items` | everything gch currently shows, all sources |
 | `POST /v1/sources/{source}/refresh` | poll a command/http source now |
 | `POST /v1/refresh` | poll all sources now |
+| `GET /v1/inbox[?all=1&source=…]` | inbox entries (unread unless `all`) |
+| `POST /v1/inbox/{source}/{id}/read` | mark read (`/unread`, `/archive` likewise) |
+| `POST /v1/inbox/{source}/read`, `POST /v1/inbox/read` | mark a source / everything read |
 | `GET /v1/health` | `{"ok":true}` |
 
 Body: one item, an array, or `{"items": [...]}`. Max 1 MB, `Content-Length` required (curl does this).

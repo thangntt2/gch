@@ -20,7 +20,7 @@ struct GchCLI: ParsableCommand {
         """,
         subcommands: [
             SetItem.self, Start.self, Done.self, Fail.self, Remove.self,
-            RunCommand.self, List.self, Refresh.self, Hook.self, Status.self, AppCommand.self,
+            RunCommand.self, List.self, Inbox.self, Refresh.self, Hook.self, Status.self, AppCommand.self,
         ])
 }
 
@@ -279,6 +279,84 @@ struct List: ParsableCommand {
                 print("  \(state) \(progress)  \(item.title)  (\(item.id))\(detail)")
             }
         }
+    }
+}
+
+// MARK: - Inbox
+
+struct Inbox: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Read and triage the inbox (sources with `view: inbox`).",
+        discussion: """
+        Add items to an inbox push source like any other: gch set crawler post-1 --title "..." --url ...
+          gch inbox                     unread entries
+          gch inbox ls --all            everything not archived
+          gch inbox read jira PROJ-12   mark one read (also: unread, archive)
+          gch inbox read jira           mark a source read; `gch inbox read` marks everything read
+        """,
+        subcommands: [InboxList.self, InboxRead.self, InboxUnread.self, InboxArchive.self],
+        defaultSubcommand: InboxList.self)
+}
+
+struct InboxList: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "ls", abstract: "List inbox entries (unread by default).")
+
+    @Argument(help: "Only this source.") var source: String?
+    @Flag(help: "Include read entries.") var all = false
+    @Flag(help: "Print raw JSON.") var json = false
+
+    func run() throws {
+        var query: [String: String] = [:]
+        if let source { query["source"] = source }
+        if all { query["all"] = "1" }
+        let data = try client(launch: false).send("GET", "/v1/inbox", query: query)
+        guard !json else {
+            print(String(decoding: data, as: UTF8.self), terminator: "")
+            return
+        }
+        struct Entry: Decodable { let source: String; let unread: Bool; let gone: Bool; let item: Item }
+        struct Response: Decodable { let entries: [Entry] }
+        let entries = try JSONDecoder().decode(Response.self, from: data).entries
+        if entries.isEmpty { print(all ? "(inbox empty)" : "(no unread entries)") }
+        for entry in entries {
+            let mark = entry.unread ? "●" : entry.gone ? "-" : " "
+            let meta = [entry.item.subtitle, entry.item.author].compactMap { $0 }.joined(separator: " · ")
+            print("\(mark) [\(entry.source)] \(entry.item.title)  (\(entry.item.id))" + (meta.isEmpty ? "" : "  — \(meta)"))
+            if let url = entry.item.url { print("    \(url)") }
+        }
+    }
+}
+
+struct InboxRead: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "read", abstract: "Mark an entry read; without an id a whole source; without arguments everything.")
+
+    @Argument(help: "Source.") var source: String?
+    @Argument(help: "Item id.") var id: String?
+
+    func run() throws {
+        let path = ["/v1/inbox", source, id, "read"].compactMap { $0 }.joined(separator: "/")
+        try client(launch: false).send("POST", path)
+    }
+}
+
+struct InboxUnread: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "unread", abstract: "Mark an entry unread.")
+
+    @OptionGroup var target: Target
+
+    func run() throws {
+        try client(launch: false).send("POST", "/v1/inbox/\(target.source)/\(target.id)/unread")
+    }
+}
+
+struct InboxArchive: ParsableCommand {
+    static let configuration = CommandConfiguration(commandName: "archive", abstract: "Hide an entry; it won't come back as new.")
+
+    @OptionGroup var target: Target
+
+    func run() throws {
+        try client(launch: false).send("POST", "/v1/inbox/\(target.source)/\(target.id)/archive")
     }
 }
 

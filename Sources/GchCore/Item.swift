@@ -43,9 +43,13 @@ public struct Item: Codable, Sendable, Equatable, Identifiable {
     public var eta: Date?
     /// Push items only: seconds after the last update before the item expires.
     public var ttl: Double?
+    /// Inbox: when the thing happened (created, assigned, published). Sorts the inbox.
+    public var date: Date?
+    /// Inbox: who it's from.
+    public var author: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, state, subtitle, detail, url, progress, startedAt, finishedAt, eta, ttl
+        case id, title, state, subtitle, detail, url, progress, startedAt, finishedAt, eta, ttl, date, author
     }
 
     public init(id: String, title: String? = nil, state: ItemState = .unknown) {
@@ -74,6 +78,8 @@ public struct Item: Codable, Sendable, Equatable, Identifiable {
         finishedAt = patch.finishedAt.applied(to: finishedAt)
         eta = patch.eta.applied(to: eta)
         ttl = patch.ttl.applied(to: ttl)
+        date = patch.date.applied(to: date)
+        author = patch.author.applied(to: author)
     }
 
     /// Accepts 0...1; values above 1 are read as percent.
@@ -116,6 +122,8 @@ public struct ItemPatch: Decodable, Sendable, Equatable {
     public var finishedAt: Patch<Date> = .absent
     public var eta: Patch<Date> = .absent
     public var ttl: Patch<Double> = .absent
+    public var date: Patch<Date> = .absent
+    public var author: Patch<String> = .absent
 
     public init(id: String, title: String? = nil, state: ItemState? = nil) {
         self.id = id
@@ -145,6 +153,8 @@ public struct ItemPatch: Decodable, Sendable, Equatable {
         finishedAt = Self.date(c, .finishedAt)
         eta = Self.date(c, .eta)
         ttl = Self.number(c, .ttl)
+        date = Self.date(c, .date)
+        author = Self.string(c, .author)
     }
 
     private static func string(_ c: Container, _ key: Item.CodingKeys) -> Patch<String> {
