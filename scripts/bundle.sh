@@ -16,6 +16,8 @@ BIN="$(swift build -c "$CONFIG" --disable-sandbox --show-bin-path)/gch"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/gch"
+# Guide for coding agents; the app copies it to ~/.config/gch/AGENTS.md at launch.
+cp -X "$ROOT/bundle/AGENTS.md" "$APP/Contents/Resources/AGENTS.md"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

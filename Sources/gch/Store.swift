@@ -99,6 +99,9 @@ final class Store {
         restorePush()
         restoreInbox()
         do { try ConfigLoader.ensureExists() } catch { configError = "could not create config: \(error.localizedDescription)" }
+        if let guide = Bundle.main.url(forResource: "AGENTS", withExtension: "md") {
+            try? ConfigLoader.syncAgentGuide(from: guide)  // best effort: never blocks startup
+        }
         reloadConfig()
         ticker = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
             Task { @MainActor in Store.shared.tick() }

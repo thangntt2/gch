@@ -268,6 +268,20 @@ public enum ConfigLoader {
         try Data(defaultTemplate.utf8).write(to: file, options: .atomic)
     }
 
+    public static var agentGuide: URL { directory.appending(path: "AGENTS.md") }
+
+    /// Copies the guide for coding agents (shipped in the app bundle) next to the config, so an
+    /// agent working in ~/.config/gch finds it. Rewrites only when the contents differ, which keeps
+    /// it current across app updates. Returns whether it wrote the file.
+    @discardableResult
+    public static func syncAgentGuide(from bundled: URL, to target: URL = agentGuide) throws -> Bool {
+        let data = try Data(contentsOf: bundled)
+        if (try? Data(contentsOf: target)) == data { return false }
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: target, options: .atomic)
+        return true
+    }
+
     public static func parse(_ data: Data) throws -> AppConfig {
         let text = String(decoding: data, as: UTF8.self)
         let config: AppConfig

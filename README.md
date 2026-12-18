@@ -21,6 +21,8 @@ open ~/Applications/gch.app   # or just run any gch command: the CLI starts the 
 
 First launch writes `~/.config/gch/config.yaml`. Edits reload automatically; if a saved config is invalid, gch keeps the last good one and shows the error in the menu.
 
+Every launch also copies `~/.config/gch/AGENTS.md` from the app bundle (source: `bundle/AGENTS.md`): a guide for coding agents customizing gch (config reference, item schema, CLI, examples). Run your agent in that folder (or tell it to read that file) and ask, e.g., "track my GitHub Actions runs". The file is overwritten when it changes, so keep your own notes elsewhere.
+
 > Builds pass `--disable-sandbox` to SwiftPM because its sandbox breaks macro plugins when the build itself runs inside a sandbox. `@State` is avoided in the views for the same toolchain reason (the CLT don't ship the SwiftUI macro plugin).
 
 ## CLI

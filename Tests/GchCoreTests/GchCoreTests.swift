@@ -403,3 +403,22 @@ import Testing
         #expect(config.inboxSources.map(\.id) == ["jira"])
     }
 }
+
+@Suite struct AgentGuideTests {
+    @Test func copiesThenRewritesOnlyWhenChanged() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "gch-guide-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bundled = dir.appending(path: "bundled.md")
+        let target = dir.appending(path: "config/AGENTS.md")
+
+        try Data("v1".utf8).write(to: bundled)
+        #expect(try ConfigLoader.syncAgentGuide(from: bundled, to: target))
+        #expect(try String(contentsOf: target, encoding: .utf8) == "v1")
+        #expect(try !ConfigLoader.syncAgentGuide(from: bundled, to: target))
+
+        try Data("v2".utf8).write(to: bundled)
+        #expect(try ConfigLoader.syncAgentGuide(from: bundled, to: target))
+        #expect(try String(contentsOf: target, encoding: .utf8) == "v2")
+    }
+}
