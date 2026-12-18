@@ -38,6 +38,26 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate, @unchecked Sen
         UNUserNotificationCenter.current().add(request)
     }
 
+    /// One notification per sync: the item itself when there's one, a count with the first titles otherwise.
+    func notify(newEntries entries: [InboxEntry], sourceName: String) {
+        guard isAvailable, let first = entries.first else { return }
+        let content = UNMutableNotificationContent()
+        if entries.count == 1 {
+            content.title = first.item.title
+            content.subtitle = sourceName
+            content.body = [first.item.author, first.item.subtitle].compactMap { $0 }.joined(separator: " · ")
+            if let url = first.item.url { content.userInfo = ["url": url] }
+        } else {
+            content.title = "\(entries.count) new in \(sourceName)"
+            let titles = entries.prefix(3).map { "• " + $0.item.title }
+            content.body = (titles + (entries.count > 3 ? ["and \(entries.count - 3) more"] : [])).joined(separator: "\n")
+        }
+        content.sound = .default
+        content.threadIdentifier = "inbox." + sourceName
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
     // Show banners even though gch counts as the active app while its popover is open.
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {

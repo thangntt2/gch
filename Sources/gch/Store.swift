@@ -15,6 +15,16 @@ struct SourceSection: Identifiable {
     let isFetching: Bool
 }
 
+/// An inbox source's fetch status, for the inbox tab's source filter and error lines.
+struct InboxSource: Identifiable {
+    let id: String
+    let name: String
+    let unread: Int
+    let error: String?
+    let isFetching: Bool
+    let isPolled: Bool
+}
+
 struct Summary: Equatable {
     var running = 0
     var queued = 0
@@ -23,6 +33,7 @@ struct Summary: Equatable {
     /// Mean progress of active items that report one.
     var progress: Double?
     var sourceErrors = 0
+    var unread = 0
 
     var active: Int { running + queued }
 
@@ -32,6 +43,7 @@ struct Summary: Equatable {
         if queued > 0 { parts.append("\(queued) queued") }
         if waiting > 0 { parts.append("\(waiting) waiting") }
         if unseenFailures > 0 { parts.append("\(unseenFailures) failed") }
+        if unread > 0 { parts.append("\(unread) unread") }
         if sourceErrors > 0 { parts.append("\(sourceErrors) source error\(sourceErrors == 1 ? "" : "s")") }
         return parts.isEmpty ? "gch — idle" : "gch — " + parts.joined(separator: ", ")
     }
@@ -61,6 +73,7 @@ final class Store {
     private(set) var serverStatus: ServerStatus = .disabled
     private var polled: [String: PolledStatus] = [:]
     private var push = PushState()
+    private(set) var inbox = InboxState()
     /// Advanced periodically so time-based filtering (hideFinishedAfter) re-evaluates.
     private var clock = Date()
     /// Failures that finished after this point light up the menu bar badge.
@@ -84,7 +97,11 @@ final class Store {
     func start() {
         notifier.setUp()
         restorePush()
+        restoreInbox()
         do { try ConfigLoader.ensureExists() } catch { configError = "could not create config: \(error.localizedDescription)" }
+        if let guide = Bundle.main.url(forResource: "AGENTS", withExtension: "md") {
+            try? ConfigLoader.syncAgentGuide(from: guide)  // best effort: never blocks startup
+        }
         reloadConfig()
         ticker = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { _ in
             Task { @MainActor in Store.shared.tick() }
@@ -95,13 +112,20 @@ final class Store {
         pollTasks.values.forEach { $0.cancel() }
         server?.stop()
         savePush()
+        saveInbox()
     }
 
     private func tick() {
         let now = Date()
-        for source in push.expire(now: now) {
-            track(source: source, items: push.items(in: source))
+        var pushChangedSources = push.expire(now: now)
+        let cutoff = now.addingTimeInterval(-config.inbox.keepFor.value)
+        for source in config.inboxSources where !source.isPolled {
+            if push.removeItems(in: source.id, firstSeenBefore: cutoff) { pushChangedSources.insert(source.id) }
         }
+        for source in pushChangedSources {
+            pushChanged(source)
+        }
+        if inbox.prune(keepFor: config.inbox.keepFor.value, now: now) { saveInbox() }
         clock = now
     }
 
@@ -160,6 +184,18 @@ final class Store {
             startPolling(source)
         }
 
+        // Inbox data follows the config: forget sources that are gone or no longer inbox sources.
+        let inboxIDs = Set(newConfig.inboxSources.map(\.id))
+        var inboxChanged = false
+        for id in Set(inbox.sources.keys).union(inbox.synced) where !inboxIDs.contains(id) {
+            inbox.removeSource(id)
+            inboxChanged = true
+        }
+        if inboxChanged { saveInbox() }
+        for source in newConfig.inboxSources where !source.isPolled {
+            syncInbox(source.id, items: push.items(in: source.id))
+        }
+
         if old.push != newConfig.push || server == nil {
             restartServer()
         }
@@ -196,7 +232,11 @@ final class Store {
         case .success(let items):
             status.items = items
             status.error = nil
-            track(source: source.id, items: items)
+            if source.isInbox {
+                syncInbox(source.id, items: items)
+            } else {
+                track(source: source.id, items: items)
+            }
         case .failure(let error):
             status.error = error.localizedDescription  // keep the last good items
         }
@@ -273,6 +313,7 @@ final class Store {
         var listed = Set<String>()
         for source in config.sources where source.enabled {
             listed.insert(source.id)
+            guard !source.isInbox else { continue }
             if source.isPolled {
                 let status = polled[source.id] ?? PolledStatus()
                 let (shown, hidden) = visible(status.items, source: source.id)
@@ -283,7 +324,8 @@ final class Store {
                 result.append(pushSection(source.id, name: source.displayName))
             }
         }
-        for id in push.sourceIDs where !listed.contains(id) {
+        let inboxIDs = Set(config.sources.filter(\.isInbox).map(\.id))
+        for id in push.sourceIDs where !listed.contains(id) && !inboxIDs.contains(id) {
             result.append(pushSection(id, name: id))
         }
         return result
@@ -314,6 +356,10 @@ final class Store {
             }
         }
         summary.progress = progress.isEmpty ? nil : progress.reduce(0, +) / Double(progress.count)
+        for source in inboxSources {
+            summary.unread += source.unread
+            if source.error != nil { summary.sourceErrors += 1 }
+        }
         return summary
     }
 
@@ -393,6 +439,18 @@ final class Store {
             }
             return .json(200, ["sources": sources])
 
+        case ("GET", 2) where s[1] == "inbox":
+            let all = request.query["all"] == "1" || request.query["all"] == "true"
+            let names = Dictionary(uniqueKeysWithValues: config.inboxSources.map { ($0.id, $0.displayName) })
+            let entries = inboxEntries(source: request.query["source"], unreadOnly: !all).map {
+                InboxEntryDTO(source: $0.source, sourceName: names[$0.source] ?? $0.source, unread: $0.isUnread,
+                              gone: $0.isGone, firstSeen: $0.firstSeen, item: $0.item)
+            }
+            return .json(200, ["entries": entries])
+
+        case ("POST", _) where s.count >= 3 && s[1] == "inbox":
+            return inboxAction(s)
+
         case ("POST", 2) where s[1] == "items":
             return pushItems(request, source: request.query["source"] ?? "push", replace: false)
 
@@ -455,8 +513,114 @@ final class Store {
     }
 
     private func pushChanged(_ source: String) {
-        track(source: source, items: push.items(in: source))
+        if config.source(source)?.isInbox == true {
+            syncInbox(source, items: push.items(in: source))
+        } else {
+            track(source: source, items: push.items(in: source))
+        }
         savePush()
+    }
+
+    // MARK: Inbox
+
+    var hasInbox: Bool { !config.inboxSources.isEmpty }
+
+    var inboxSources: [InboxSource] {
+        config.inboxSources.map { source in
+            let status = polled[source.id]
+            return InboxSource(id: source.id, name: source.displayName, unread: inbox.unreadCount(sources: [source.id]),
+                               error: status?.error, isFetching: status?.isFetching ?? false, isPolled: source.isPolled)
+        }
+    }
+
+    func inboxEntries(source: String?, unreadOnly: Bool) -> [InboxEntry] {
+        let ids = source.map { Set([$0]) } ?? Set(config.inboxSources.map(\.id))
+        return inbox.entries(sources: ids, unreadOnly: unreadOnly)
+    }
+
+    private func syncInbox(_ sourceID: String, items: [Item]) {
+        guard let source = config.source(sourceID), source.isInbox else { return }
+        let before = inbox
+        let result = inbox.sync(source: sourceID, items: items, backfill: source.backfill, onGone: source.onGone)
+        if inbox != before { saveInbox() }
+        if !result.isBackfill, !result.added.isEmpty, source.notify, config.notifications.enabled {
+            notifier.notify(newEntries: result.added, sourceName: source.displayName)
+        }
+    }
+
+    func setRead(_ entry: InboxEntry, _ read: Bool = true) {
+        if inbox.markRead(entry.item.id, in: entry.source, read: read) { saveInbox() }
+    }
+
+    func archive(_ entry: InboxEntry) {
+        if inbox.archive(entry.item.id, in: entry.source) { saveInbox() }
+    }
+
+    func markAllRead(source: String?) {
+        if inbox.markAllRead(source: source) > 0 { saveInbox() }
+    }
+
+    /// Opens the entry's link and marks it read.
+    func open(_ entry: InboxEntry) {
+        setRead(entry)
+        guard let raw = entry.item.url, let url = URL(string: raw) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func refreshInbox(source: String?) {
+        for s in config.inboxSources where s.isPolled && (source == nil || s.id == source) {
+            refresh(sourceID: s.id)
+        }
+    }
+
+    private var inboxFile: URL {
+        URL.applicationSupportDirectory.appending(path: "gch/inbox.json")
+    }
+
+    private func restoreInbox() {
+        guard let data = try? Data(contentsOf: inboxFile), let state = try? InboxState.decode(data) else { return }
+        inbox = state
+    }
+
+    private func saveInbox() {
+        do {
+            try FileManager.default.createDirectory(at: inboxFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try inbox.encoded().write(to: inboxFile, options: .atomic)
+        } catch {
+            NSLog("gch: could not save inbox: \(error)")
+        }
+    }
+
+    private struct InboxEntryDTO: Encodable {
+        let source: String
+        let sourceName: String
+        let unread: Bool
+        let gone: Bool
+        let firstSeen: Date
+        let item: Item
+    }
+
+    private func inboxAction(_ s: [String]) -> HTTPResponse {
+        // /v1/inbox/read                     all read
+        // /v1/inbox/{source}/read            source read
+        // /v1/inbox/{source}/{id}/{action}   read | unread | archive
+        let action = s.last ?? ""
+        if s.count == 3 || s.count == 4 {
+            guard action == "read" else { return .error(404, "unknown inbox action \"\(action)\"") }
+            let source = s.count == 4 ? s[2] : nil
+            if let source, config.source(source)?.isInbox != true { return .error(404, "no inbox source \"\(source)\"") }
+            markAllRead(source: source)
+            return .ok()
+        }
+        guard s.count == 5 else { return .error(404, "not found") }
+        guard let entry = inbox.sources[s[2]]?[s[3]] else { return .error(404, "no inbox entry \"\(s[3])\" in \"\(s[2])\"") }
+        switch action {
+        case "read": setRead(entry)
+        case "unread": setRead(entry, false)
+        case "archive": archive(entry)
+        default: return .error(404, "unknown inbox action \"\(action)\" (read, unread, archive)")
+        }
+        return .ok()
     }
 
     // MARK: Push persistence (survives restarts)

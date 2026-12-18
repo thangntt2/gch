@@ -2,7 +2,7 @@ PREFIX_APP ?= $(HOME)/Applications
 BIN_DIR    ?= $(HOME)/.local/bin
 CONFIG_DIR ?= $(HOME)/.config/gch
 
-.PHONY: build test app run install examples clean
+.PHONY: build test app pkg run install examples clean
 
 build:
 	swift build --disable-sandbox
@@ -12,6 +12,10 @@ test:
 
 app:
 	scripts/bundle.sh release
+
+# Installer package: build/gch-<version>.pkg (GCH_VERSION=x.y.z make pkg)
+pkg:
+	scripts/package.sh
 
 # Run the bundled app in the foreground (logs to the terminal).
 run: app

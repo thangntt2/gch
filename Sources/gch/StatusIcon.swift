@@ -1,6 +1,7 @@
 import AppKit
 
-/// Draws the menu bar icon: a progress ring, an attention dot, and the active count.
+/// Draws the menu bar icon: a progress ring, attention dots (orange waiting, red failure, blue unread inbox),
+/// and the active count.
 enum StatusIcon {
     static func image(for summary: Summary) -> NSImage {
         let count = summary.active > 0 ? "\(summary.active)" : nil
@@ -40,6 +41,12 @@ enum StatusIcon {
                 let badge = NSRect(x: 11, y: 11, width: 6.5, height: 6.5)
                 NSColor.systemRed.setFill()
                 NSBezierPath(ovalIn: badge).fill()
+            }
+
+            if summary.unread > 0 {
+                let dot = NSRect(x: 11, y: 0.5, width: 6.5, height: 6.5)
+                NSColor.systemBlue.setFill()
+                NSBezierPath(ovalIn: dot).fill()
             }
 
             if let count {

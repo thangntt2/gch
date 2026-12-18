@@ -1,0 +1,41 @@
+#!/bin/bash
+# Runs as root after the gch package is installed. Never fails the install.
+
+APP="/Applications/gch.app"
+BIN_LINK="/usr/local/bin/gch"
+EXAMPLES="/usr/local/share/gch/examples"
+
+# CLI on PATH (same binary as the app).
+mkdir -p /usr/local/bin
+ln -sf "$APP/Contents/MacOS/gch" "$BIN_LINK"
+
+# Per-user setup for whoever is logged in at the console.
+user="$(stat -f %Su /dev/console 2>/dev/null)"
+if [[ -z "$user" || "$user" == "root" || "$user" == "loginwindow" ]]; then
+    exit 0
+fi
+uid="$(id -u "$user")"
+home="$(dscl . -read "/Users/$user" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+
+as_user() { launchctl asuser "$uid" sudo -u "$user" "$@"; }
+
+# Example transforms/scripts next to the config; existing files are kept.
+if [[ -d "$home" && -d "$EXAMPLES" ]]; then
+    for dir in transforms scripts; do
+        [[ -d "$EXAMPLES/$dir" ]] || continue
+        as_user mkdir -p "$home/.config/gch/$dir"
+        for f in "$EXAMPLES/$dir"/*; do
+            [[ -e "$f" ]] && as_user cp -n "$f" "$home/.config/gch/$dir/" 2>/dev/null
+        done
+    done
+    as_user chmod +x "$home/.config/gch/scripts/"*.sh 2>/dev/null
+fi
+
+# Restart the app if an older copy was running, so the new binary takes over.
+if pgrep -u "$uid" -f "gch.app/Contents/MacOS/gch" >/dev/null; then
+    pkill -u "$uid" -f "gch.app/Contents/MacOS/gch"
+    sleep 1
+    as_user open -g "$APP"
+fi
+
+exit 0

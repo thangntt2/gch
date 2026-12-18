@@ -284,3 +284,141 @@ import Testing
         #expect(action(#"{"hook_event_name":"PostCompact","session_id":"s"}"#) == .ignore)
     }
 }
+
+@Suite struct InboxTests {
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func item(_ id: String, daysAgo: Double? = nil) -> Item {
+        var item = Item(id: id)
+        item.date = daysAgo.map { t0.addingTimeInterval(-$0 * 86400) }
+        return item
+    }
+
+    @Test func firstSyncBackfillsNewestUpToLimit() {
+        var inbox = InboxState()
+        let items = [item("old", daysAgo: 9), item("new", daysAgo: 1), item("mid", daysAgo: 5), item("undated")]
+        let result = inbox.sync(source: "jira", items: items, backfill: 2, onGone: .auto, now: t0)
+        #expect(result.isBackfill)
+        #expect(result.added.map(\.item.id) == ["new", "mid"])
+        #expect(inbox.entries().map(\.item.id) == ["new", "mid"])
+        #expect(inbox.unreadCount() == 2)
+    }
+
+    @Test func laterSyncsAddOnlyNewIDs() {
+        var inbox = InboxState()
+        inbox.sync(source: "jira", items: [item("a"), item("b"), item("c")], backfill: 1, onGone: .auto, now: t0)
+        let result = inbox.sync(source: "jira", items: [item("a"), item("b"), item("c"), item("d")],
+                                backfill: 1, onGone: .auto, now: t0 + 60)
+        #expect(!result.isBackfill)
+        #expect(result.added.map(\.item.id) == ["d"])
+        #expect(Set(inbox.entries(unreadOnly: true).map(\.item.id)) == ["a", "d"])
+    }
+
+    @Test func goneAutoKeepsUnreadDropsRead() {
+        var inbox = InboxState()
+        inbox.sync(source: "s", items: [item("a"), item("b")], backfill: 10, onGone: .auto, now: t0)
+        inbox.markRead("b", in: "s")
+        inbox.sync(source: "s", items: [], backfill: 10, onGone: .auto, now: t0 + 60)
+        let entries = inbox.entries()
+        #expect(entries.map(\.item.id) == ["a"])
+        #expect(entries.first?.goneAt == t0 + 60)
+        // Coming back clears the gone mark and doesn't count as new.
+        let result = inbox.sync(source: "s", items: [item("a")], backfill: 10, onGone: .auto, now: t0 + 120)
+        #expect(result.added.isEmpty)
+        #expect(inbox.entries().first?.isGone == false)
+    }
+
+    @Test func goneKeepAndDrop() {
+        var keep = InboxState(), drop = InboxState()
+        for policy in [SourceConfig.GonePolicy.keep, .drop] {
+            var inbox = InboxState()
+            inbox.sync(source: "s", items: [item("a")], backfill: 10, onGone: policy, now: t0)
+            inbox.markRead("a", in: "s")
+            inbox.sync(source: "s", items: [], backfill: 10, onGone: policy, now: t0 + 1)
+            if policy == .keep { keep = inbox } else { drop = inbox }
+        }
+        #expect(keep.entries().map(\.isGone) == [true])
+        #expect(drop.entries().isEmpty)
+    }
+
+    @Test func archivedStaysKnown() {
+        var inbox = InboxState()
+        inbox.sync(source: "s", items: [item("a")], backfill: 10, onGone: .auto, now: t0)
+        let archived = inbox.archive("a", in: "s")
+        #expect(archived)
+        let result = inbox.sync(source: "s", items: [item("a")], backfill: 10, onGone: .auto, now: t0 + 1)
+        #expect(result.added.isEmpty)
+        #expect(inbox.entries().isEmpty)
+    }
+
+    @Test func pruneArchivesListedAndDeletesGone() {
+        var inbox = InboxState()
+        inbox.sync(source: "s", items: [item("listed"), item("gone")], backfill: 10, onGone: .keep, now: t0)
+        inbox.sync(source: "s", items: [item("listed")], backfill: 10, onGone: .keep, now: t0 + 1)
+        let early = inbox.prune(keepFor: 30 * 86400, now: t0 + 29 * 86400)
+        let late = inbox.prune(keepFor: 30 * 86400, now: t0 + 31 * 86400)
+        #expect(!early && late)
+        #expect(inbox.entries().isEmpty)
+        #expect(inbox.sources["s"]?.keys.sorted() == ["listed"])
+        // Still listed, so it doesn't come back as new.
+        let again = inbox.sync(source: "s", items: [item("listed")], backfill: 10, onGone: .keep, now: t0 + 32 * 86400)
+        #expect(again.added.isEmpty)
+    }
+
+    @Test func markAllReadPerSource() {
+        var inbox = InboxState()
+        inbox.sync(source: "a", items: [item("1"), item("2")], backfill: 10, onGone: .auto, now: t0)
+        inbox.sync(source: "b", items: [item("3")], backfill: 10, onGone: .auto, now: t0)
+        let marked = inbox.markAllRead(source: "a")
+        #expect(marked == 2)
+        #expect(inbox.unreadCount() == 1)
+        #expect(inbox.unreadCount(sources: ["a"]) == 0)
+    }
+
+    @Test func roundTrips() throws {
+        var inbox = InboxState()
+        inbox.sync(source: "s", items: [item("a", daysAgo: 1)], backfill: 10, onGone: .auto, now: t0)
+        #expect(try InboxState.decode(inbox.encoded()) == inbox)
+    }
+
+    @Test func parsesDateAndAuthor() throws {
+        let items = try Snapshot.items(from: Data(#"[{"id":"a","date":"2026-12-01T10:00:00Z","author":"sam"}]"#.utf8))
+        #expect(items.first?.author == "sam")
+        #expect(items.first?.date == FlexibleDate.parse("2026-12-01T10:00:00Z"))
+    }
+
+    @Test func parsesInboxConfig() throws {
+        let yaml = """
+        inbox: {keepFor: 7d}
+        sources:
+          - {id: jira, command: "true", view: inbox, backfill: 20, onGone: drop, notify: false}
+          - {id: glue, command: "true"}
+        """
+        let config = try ConfigLoader.parse(Data(yaml.utf8))
+        #expect(config.inbox.keepFor.value == 7 * 86400)
+        let jira = try #require(config.source("jira"))
+        #expect(jira.isInbox && jira.backfill == 20 && jira.onGone == .drop && !jira.notify)
+        let glue = try #require(config.source("glue"))
+        #expect(glue.view == .jobs && glue.backfill == 100 && glue.onGone == .auto && glue.notify)
+        #expect(config.inboxSources.map(\.id) == ["jira"])
+    }
+}
+
+@Suite struct AgentGuideTests {
+    @Test func copiesThenRewritesOnlyWhenChanged() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "gch-guide-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let bundled = dir.appending(path: "bundled.md")
+        let target = dir.appending(path: "config/AGENTS.md")
+
+        try Data("v1".utf8).write(to: bundled)
+        #expect(try ConfigLoader.syncAgentGuide(from: bundled, to: target))
+        #expect(try String(contentsOf: target, encoding: .utf8) == "v1")
+        #expect(try !ConfigLoader.syncAgentGuide(from: bundled, to: target))
+
+        try Data("v2".utf8).write(to: bundled)
+        #expect(try ConfigLoader.syncAgentGuide(from: bundled, to: target))
+        #expect(try String(contentsOf: target, encoding: .utf8) == "v2")
+    }
+}
